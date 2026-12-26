@@ -1,6 +1,6 @@
 # GCP setup (one-time, in order)
 
-What this deploys: one Cloud Run service (webhook), one runtime service account with **no project roles**, secrets in Secret Manager, deploys from GitHub Actions through Workload Identity Federation (no keys).
+What this deploys: one Cloud Run service (webhook), a runtime service account with read-only Sheets access and Firestore access for notification routing/idempotency records, secrets in Secret Manager, and deploys from GitHub Actions through Workload Identity Federation (no keys).
 
 ## Accepted risk: the Sheet is the master members sheet
 
@@ -8,6 +8,7 @@ Sharing the file to the service account as Viewer exposes **every tab and column
 
 - it requests only the header row and the `tele_name`, `expired_date` and `mem_points` columns, found by header name, for the one tab (resolved from the gid);
 - it keeps only username → (date, points) in memory and never returns or logs other columns, usernames, dates or points.
+- for monthly reminders, it stores private chat IDs and Telegram user IDs in Firestore. Each record is keyed by a hash of the Telegram user ID and looked up using a hash of the normalized username, so a username change replaces the old mapping when the member next interacts privately. These routing records expire after 90 days. A hashed per-user/month attempt marker prevents duplicate reminders and expires after 120 days. Firestore TTL policies must be enabled for these collections.
 
 The expected header row is `id | full_name | email | cohort_id | tele_name | country | first_joined_date | latest_renew_date | expired_date | status | mem_points` (order is free; names must match, each exactly once).
 
@@ -55,16 +56,24 @@ export ALLOWED_GROUP_IDS=-1001234567890   # comma-separated chat ids of the regi
    ```
    (If a flag is rejected, run `gcloud billing budgets create --help` or create it in the console: Billing → Budgets.)
 
-3. **Enable APIs.**
+3. **Enable APIs and create the Firestore database.**
    ```bash
    gcloud services enable run.googleapis.com artifactregistry.googleapis.com \
-     secretmanager.googleapis.com sheets.googleapis.com iam.googleapis.com \
+     secretmanager.googleapis.com sheets.googleapis.com firestore.googleapis.com iam.googleapis.com \
      iamcredentials.googleapis.com sts.googleapis.com
+   gcloud firestore databases create --location="$REGION" --type=firestore-native
    ```
 
-4. **Runtime service account (no project roles).**
+4. **Runtime service account and Firestore access.**
    ```bash
    gcloud iam service-accounts create "$RUNTIME_SA" --display-name="mmdt member bot runtime"
+   gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+     --member="serviceAccount:$RUNTIME_SA_EMAIL" --role=roles/datastore.user
+   ```
+   Create TTL policies for both collections (they take effect when the collections are used):
+   ```bash
+   gcloud firestore fields ttls update expires_at --collection-group=private_chats --enable-ttl
+   gcloud firestore fields ttls update expires_at --collection-group=monthly_notifications --enable-ttl
    ```
 
 5. **Artifact Registry** (keep only recent images to stay in the free 0.5 GB).
@@ -79,11 +88,13 @@ export ALLOWED_GROUP_IDS=-1001234567890   # comma-separated chat ids of the regi
    read -rs -p "Bot token: " TOKEN; echo
    printf %s "$TOKEN" | gcloud secrets create telegram-bot-token --data-file=-; unset TOKEN
    openssl rand -hex 32 | gcloud secrets create telegram-webhook-secret --data-file=-
-   for s in telegram-bot-token telegram-webhook-secret; do
+   openssl rand -hex 32 | gcloud secrets create monthly-notification-secret --data-file=-
+   for s in telegram-bot-token telegram-webhook-secret monthly-notification-secret; do
      gcloud secrets add-iam-policy-binding "$s" \
        --member="serviceAccount:$RUNTIME_SA_EMAIL" --role=roles/secretmanager.secretAccessor
    done
    ```
+   For rotations, add a secret version and update the corresponding Actions version variable; do not put the secret value in GitHub Actions.
 
 7. **Share the Sheet.** Open the Sheet → Share → add `$RUNTIME_SA_EMAIL` as **Viewer** (untick "Notify"). Do not turn on link sharing. If the Sheet belongs to a Google Workspace domain that blocks sharing outside it, an admin must allow it.
 
@@ -115,7 +126,7 @@ export ALLOWED_GROUP_IDS=-1001234567890   # comma-separated chat ids of the regi
     docker build --platform linux/amd64 -t "$IMAGE" . && docker push "$IMAGE"
     gcloud run deploy "$SERVICE" --region "$REGION" --image "$IMAGE" \
       --service-account "$RUNTIME_SA_EMAIL" \
-      --set-secrets "TELEGRAM_BOT_TOKEN=telegram-bot-token:1,TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:1" \
+      --set-secrets "TELEGRAM_BOT_TOKEN=telegram-bot-token:1,TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:1,MONTHLY_NOTIFICATION_SECRET=monthly-notification-secret:1" \
       --set-env-vars "^@^SHEET_ID=$SHEET_ID@SHEET_GID=$SHEET_GID@ALLOWED_GROUP_IDS=$ALLOWED_GROUP_IDS" \
       --min-instances 0 --max-instances 1 --cpu 1 --memory 512Mi --concurrency 20 --timeout 60 \
       --allow-unauthenticated
@@ -138,6 +149,7 @@ export ALLOWED_GROUP_IDS=-1001234567890   # comma-separated chat ids of the regi
     | `CLOUD_RUN_SERVICE` | `mmdt-member-bot` |
     | `RUNTIME_SERVICE_ACCOUNT` | `$RUNTIME_SA_EMAIL` |
     | `GCP_WIF_PROVIDER` | `$WIF_PROVIDER` |
+    | `MONTHLY_NOTIFICATION_SECRET_VERSION` | `1` (Secret Manager version; value is never stored in Actions) |
     | `SHEET_ID` / `SHEET_GID` | values above (Actions **variables**, not secrets; see "Switching to a new sheet") |
     | `ALLOWED_GROUP_IDS` | comma-separated ids of the registered private groups, e.g. `-1001234567890,-1009876543210` (required; the service will not start without it). Get an id by opening the group in web.telegram.org: `#-1234567890` in the URL means `-1001234567890`. Not secret. |
 
@@ -145,7 +157,7 @@ export ALLOWED_GROUP_IDS=-1001234567890   # comma-separated chat ids of the regi
 
     A wrong `ALLOWED_GROUP_IDS` value, or a group later upgraded to a supergroup (it gets a new id), makes the bot treat that group as unregistered and leave it; an admin must re-add it. Add the new id to the variable before or right after upgrading a group. The deploy fails early with a clear message if the variable is empty.
 
-    Optional `TOKEN_SECRET_VERSION` / `WEBHOOK_SECRET_VERSION` (default `1`) when you rotate. Direct WIF with Cloud Run and Artifact Registry is expected to work but is untested here; if the first CI run fails at auth or push, check the error before widening any permission.
+    Optional `TOKEN_SECRET_VERSION`, `WEBHOOK_SECRET_VERSION`, and `MONTHLY_NOTIFICATION_SECRET_VERSION` (default `1`) when you rotate. Direct WIF with Cloud Run and Artifact Registry is expected to work but is untested here; if the first CI run fails at auth or push, check the error before widening any permission.
 
 13. **Check Sheet access (optional, local).** Proves the service account can read the tab before any user does; a `sheet refreshed: N usernames` log line later shows the same in Cloud Run. Needs `roles/iam.serviceAccountTokenCreator` on the runtime account for you:
     `gcloud auth application-default login --impersonate-service-account="$RUNTIME_SA_EMAIL" --scopes=https://www.googleapis.com/auth/spreadsheets.readonly,https://www.googleapis.com/auth/cloud-platform`

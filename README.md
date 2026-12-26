@@ -58,7 +58,7 @@ Environment variable names (see [.env.example](.env.example)):
 | `SHEET_GID` | `gid` of the members tab |
 | `ALLOWED_GROUP_IDS` | Comma-separated chat ids of registered groups, for example `-1001234567890,-1009876543210`. Required; a bad or empty value stops startup |
 | `EVENTS_URL` | Optional `https://` link shown under the My MMDT point reply. Defaults to the MMDT Events site when unset |
-| `MONTHLY_NOTIFICATION_SECRET` | Optional secret required to call `POST /notifications/monthly`. Use a 16-256 character random value |
+| `MONTHLY_NOTIFICATION_SECRET` | Secret Manager value required to call `POST /notifications/monthly`. Use a 16-256 character random value |
 
 `PORT` is set by Cloud Run. `scripts/set_webhook.py` registers, inspects or removes the webhook by hand; the app never does.
 
@@ -72,9 +72,9 @@ A wrong id, or a group that is later upgraded to a supergroup (it gets a new id)
 
 ### Month-end low-points notifications
 
-The bot can POST to `/notifications/monthly` once per month. It reads the existing `mem_points` balance, sends a private reminder when an unambiguous balance is below 3, and skips members whose private chat ID has not yet been seen by the bot.
+The bot can POST to `/notifications/monthly` once per month. It reads the existing `mem_points` balance, sends a private reminder when an unambiguous balance is below 3, and skips members whose private chat has not been recorded in the previous 90 days.
 
-Private chat IDs are learned when a member uses `/start`, `/expiry`, `/points`, or a point/expiry button in a private chat. They are held in memory, so an instance restart requires members to interact once before notifications can reach them. Ambiguous sheet rows are not notified.
+Private chat IDs are learned when a member uses `/start`, `/expiry`, `/points`, or a point/expiry button in a private chat. Firestore stores the chat ID, Telegram user ID, and an expiry timestamp. Username hashes are used for lookup; document IDs are hashes of Telegram user IDs. Chat mappings expire after 90 days, and per-user monthly attempt markers expire after 120 days. A username change replaces the previous mapping when that member next interacts privately; ambiguous mappings are skipped. See [docs/gcp-setup.md](docs/gcp-setup.md) for the data retention and setup details.
 
 Call the endpoint from Cloud Scheduler or another scheduler with:
 
@@ -83,7 +83,7 @@ POST https://YOUR-CLOUD-RUN-URL/notifications/monthly
 x-monthly-notification-secret: YOUR-MONTHLY-NOTIFICATION-SECRET
 ```
 
-Schedule it for the final day of each month. Configure `MONTHLY_NOTIFICATION_SECRET` in the deployment and in the scheduler request. The response contains only aggregate `sent`, `skipped`, and `failed` counts, with no member identifiers.
+Schedule it for the final day of each month and configure retries for non-2xx responses/timeouts. A per-user/month marker is atomically claimed before sending, so retries do not duplicate an attempt; a failed Telegram send is reported as `failed` and is not retried for that user until the next month. The response contains only aggregate `sent`, `skipped`, and `failed` counts, with no member identifiers.
 
 ## Deployment
 

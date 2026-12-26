@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 from collections import OrderedDict
+from datetime import datetime, timezone
 from typing import Optional
 
 from starlette.applications import Starlette
@@ -23,6 +24,7 @@ from telegram.ext import Application
 import handlers
 import logging_utils
 from config import Settings
+from notification_store import FirestoreNotificationStore, NotificationStore
 from sheets import MemberDirectory, adc_client
 
 log = logging.getLogger("mmdt_bot.app")
@@ -30,8 +32,8 @@ SECRET_HEADER = "x-telegram-bot-api-secret-token"
 NOTIFICATION_SECRET_HEADER = "x-monthly-notification-secret"
 LOW_POINTS_THRESHOLD = 3.0
 LOW_POINTS_TEXT = (
-    "MMDT Points reminder: your current points balance is below 3 points.\n"
-    "Join MMDT Events to earn more points."
+    "သင့်ရဲ့ MMDT Points ၃ မှတ်အောက် ရှိနေပါတယ်။\n"
+    "MMDT Events တွေမှာ ပါဝင်ပြီး ပွိုင့်များများ စုဆောင်းလိုက်ပါ။"
 )
 
 
@@ -55,6 +57,7 @@ def create_app(
     settings: Optional[Settings] = None,
     application: Optional[Application] = None,
     directory: Optional[MemberDirectory] = None,
+    notification_store: NotificationStore | None = None,
 ) -> Starlette:
     logging_utils.setup_logging()
     settings = settings or Settings.from_env()
@@ -69,6 +72,10 @@ def create_app(
     application.bot_data["directory"] = directory
     application.bot_data["allowed_groups"] = frozenset(settings.allowed_group_ids)
     application.bot_data["events_url"] = settings.events_url
+    if notification_store is None and settings.notification_secret:
+        notification_store = FirestoreNotificationStore()
+    if notification_store is not None:
+        application.bot_data["notification_store"] = notification_store
     handlers.register(application)
     recent = RecentIds()
     expected = settings.webhook_secret.encode()
@@ -86,22 +93,31 @@ def create_app(
             log.error("monthly notification sheet lookup failed")
             return JSONResponse({"sent": 0, "skipped": 0, "failed": 0}, status_code=503)
 
-        private_chats = application.bot_data.get("private_chats", {})
+        store = application.bot_data.get("notification_store")
+        if store is None:
+            return PlainTextResponse("notifications not configured", status_code=503)
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
         sent = 0
         skipped = 0
         failed = 0
         for username, _points in low:
-            chat_id = private_chats.get(username)
-            if chat_id is None:
-                skipped += 1
-                continue
             try:
+                recipient = await store.get_private_chat(username)
+                if recipient is None:
+                    skipped += 1
+                    continue
+                chat_id, telegram_user_id = recipient
+                if not await store.claim_monthly_notification(telegram_user_id, month):
+                    skipped += 1
+                    continue
                 await application.bot.send_message(chat_id=chat_id, text=LOW_POINTS_TEXT)
                 sent += 1
             except Exception as exc:
                 failed += 1
-                log.error("monthly notification send failed: %s", type(exc).__name__)
-        return JSONResponse({"sent": sent, "skipped": skipped, "failed": failed})
+                log.error("monthly notification failed: %s", type(exc).__name__)
+        status = 503 if failed else 200
+        return JSONResponse({"sent": sent, "skipped": skipped, "failed": failed},
+                            status_code=status)
 
     async def telegram(request: Request) -> Response:
         # 1. Authenticate before touching the body.
@@ -137,11 +153,18 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
-        await application.initialize()
+        initialized = False
         try:
+            await application.initialize()
+            initialized = True
             yield
         finally:
-            await application.shutdown()
+            try:
+                if initialized:
+                    await application.shutdown()
+            finally:
+                if notification_store is not None:
+                    notification_store.close()
 
     return Starlette(
         routes=[

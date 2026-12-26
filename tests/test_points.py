@@ -129,9 +129,12 @@ def test_expiry_button_and_command_still_work_in_group_and_dm():
 
 def test_private_chat_is_recorded_by_normalized_username():
     ctx = make_ctx()
+    store = Mock()
+    store.remember_private_chat = AsyncMock()
+    ctx.application.bot_data["notification_store"] = store
     update = command_update(USER, "private", "@Bob_FAKE")
     run(handlers.points_command(update, ctx))
-    assert ctx.application.bot_data["private_chats"] == {"bob_fake": USER}
+    store.remember_private_chat.assert_awaited_once_with("@Bob_FAKE", USER, USER)
 
 
 @pytest.mark.parametrize("fn_kind", ["command", "button"])

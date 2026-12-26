@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from starlette.testclient import TestClient
+from telegram.error import Forbidden, RetryAfter
 
 import app as app_module
 from config import DEFAULT_EVENTS_URL, Settings
@@ -27,6 +28,28 @@ class FakeApplication:
 
     async def process_update(self, update):
         self.processed.append(update.update_id)
+
+
+class FakeNotificationStore:
+    def __init__(self):
+        self.chats = {}
+        self.claimed = set()
+
+    async def remember_private_chat(self, username, chat_id, telegram_user_id):
+        self.chats[username.casefold()] = (chat_id, telegram_user_id)
+
+    async def get_private_chat(self, username):
+        return self.chats.get(username.casefold())
+
+    async def claim_monthly_notification(self, telegram_user_id, month):
+        key = (telegram_user_id, month)
+        if key in self.claimed:
+            return False
+        self.claimed.add(key)
+        return True
+
+    def close(self):
+        pass
 
 
 def update_json(update_id=1):
@@ -130,8 +153,12 @@ def test_monthly_notification_endpoint_auth_and_delivery():
     fake.bot.send_message = AsyncMock()
     directory = Mock()
     directory.low_points = AsyncMock(return_value=[("alice_fake", 1.0), ("nobody_here", 2.0)])
+    store = FakeNotificationStore()
+    store.chats["alice_fake"] = (42, 1001)
 
-    with TestClient(app_module.create_app(settings, application=fake, directory=directory)) as client:
+    with TestClient(app_module.create_app(
+        settings, application=fake, directory=directory, notification_store=store
+    )) as client:
         forbidden = client.post("/notifications/monthly", headers={
             "x-monthly-notification-secret": "wrong"
         })
@@ -142,12 +169,12 @@ def test_monthly_notification_endpoint_auth_and_delivery():
         })
 
     assert result.status_code == 200
-    assert result.json() == {"sent": 0, "skipped": 2, "failed": 0}
-    fake.bot.send_message.assert_not_awaited()
+    assert result.json() == {"sent": 1, "skipped": 1, "failed": 0}
+    fake.bot.send_message.assert_awaited_once_with(chat_id=42, text=app_module.LOW_POINTS_TEXT)
     directory.low_points.assert_awaited_once_with(3.0)
 
 
-def test_monthly_notification_endpoint_delivers_to_known_private_chat():
+def test_monthly_notification_retry_does_not_resend():
     secret = "notification-secret-012345"
     settings = Settings("1:fake", SECRET, "S", 1, notification_secret=secret)
     fake = FakeApplication()
@@ -155,19 +182,75 @@ def test_monthly_notification_endpoint_delivers_to_known_private_chat():
     fake.bot.send_message = AsyncMock()
     directory = Mock()
     directory.low_points = AsyncMock(return_value=[("alice_fake", 1.5)])
+    store = FakeNotificationStore()
+    store.chats["alice_fake"] = (42, 1001)
 
-    asgi = app_module.create_app(settings, application=fake, directory=directory)
-    asgi.app_state = getattr(asgi, "app_state", {})
-    fake.bot_data["private_chats"] = {"alice_fake": 42}
-
-    with TestClient(asgi) as client:
+    with TestClient(app_module.create_app(
+        settings, application=fake, directory=directory, notification_store=store
+    )) as client:
         result = client.post("/notifications/monthly", headers={
+            "x-monthly-notification-secret": secret
+        })
+        retry = client.post("/notifications/monthly", headers={
             "x-monthly-notification-secret": secret
         })
 
     assert result.status_code == 200
     assert result.json() == {"sent": 1, "skipped": 0, "failed": 0}
+    assert retry.status_code == 200
+    assert retry.json() == {"sent": 0, "skipped": 1, "failed": 0}
     fake.bot.send_message.assert_awaited_once_with(chat_id=42, text=app_module.LOW_POINTS_TEXT)
+
+
+def test_monthly_notification_not_configured_returns_503():
+    settings = Settings("1:fake", SECRET, "S", 1)
+    fake = FakeApplication()
+    with TestClient(app_module.create_app(settings, application=fake, directory=object())) as client:
+        result = client.post("/notifications/monthly")
+    assert result.status_code == 503
+
+
+def test_monthly_notification_sheet_failure_returns_503():
+    secret = "notification-secret-012345"
+    settings = Settings("1:fake", SECRET, "S", 1, notification_secret=secret)
+    directory = Mock()
+    directory.low_points = AsyncMock(side_effect=RuntimeError("private details"))
+    fake = FakeApplication()
+    store = FakeNotificationStore()
+    with TestClient(app_module.create_app(
+        settings, application=fake, directory=directory, notification_store=store
+    )) as client:
+        result = client.post("/notifications/monthly", headers={
+            "x-monthly-notification-secret": secret
+        })
+    assert result.status_code == 503
+    assert result.json() == {"sent": 0, "skipped": 0, "failed": 0}
+    assert "private details" not in result.text
+
+
+@pytest.mark.parametrize("error", [Forbidden("bot blocked"), RetryAfter(1)])
+def test_monthly_notification_send_failure_is_reported_and_not_retried(error):
+    secret = "notification-secret-012345"
+    settings = Settings("1:fake", SECRET, "S", 1, notification_secret=secret)
+    fake = FakeApplication()
+    fake.bot = Mock()
+    fake.bot.send_message = AsyncMock(side_effect=error)
+    directory = Mock()
+    directory.low_points = AsyncMock(return_value=[("alice_fake", 1.5)])
+    store = FakeNotificationStore()
+    store.chats["alice_fake"] = (42, 1001)
+
+    with TestClient(app_module.create_app(
+        settings, application=fake, directory=directory, notification_store=store
+    )) as client:
+        headers = {"x-monthly-notification-secret": secret}
+        result = client.post("/notifications/monthly", headers=headers)
+        retry = client.post("/notifications/monthly", headers=headers)
+
+    assert result.status_code == 503
+    assert result.json() == {"sent": 0, "skipped": 0, "failed": 1}
+    assert retry.json() == {"sent": 0, "skipped": 1, "failed": 0}
+    assert fake.bot.send_message.await_count == 1
 
 
 def test_only_post_telegram_exists(parts):
@@ -177,7 +260,7 @@ def test_only_post_telegram_exists(parts):
 
 
 def test_app_never_registers_the_webhook():
-    src = pathlib.Path(app_module.__file__).read_text().lower()
+    src = pathlib.Path(app_module.__file__).read_text(encoding="utf-8").lower()
     assert "setwebhook" not in src and "set_webhook" not in src
 
 

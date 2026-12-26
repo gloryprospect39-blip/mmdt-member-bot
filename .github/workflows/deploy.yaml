@@ -35,6 +35,7 @@ jobs:
       ALLOWED_GROUP_IDS: ${{ vars.ALLOWED_GROUP_IDS }}
       TOKEN_SECRET_VERSION: ${{ vars.TOKEN_SECRET_VERSION || '1' }}
       WEBHOOK_SECRET_VERSION: ${{ vars.WEBHOOK_SECRET_VERSION || '1' }}
+      MONTHLY_NOTIFICATION_SECRET_VERSION: ${{ vars.MONTHLY_NOTIFICATION_SECRET_VERSION || '1' }}
     steps:
       - name: Require the ALLOWED_GROUP_IDS variable
         run: |
@@ -68,7 +69,7 @@ jobs:
             --project "$PROJECT_ID" --region "$REGION" \
             --image "$IMAGE_REF" \
             --service-account "$RUNTIME_SA" \
-            --set-secrets "TELEGRAM_BOT_TOKEN=telegram-bot-token:${TOKEN_SECRET_VERSION},TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:${WEBHOOK_SECRET_VERSION}" \
+            --set-secrets "TELEGRAM_BOT_TOKEN=telegram-bot-token:${TOKEN_SECRET_VERSION},TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:${WEBHOOK_SECRET_VERSION},MONTHLY_NOTIFICATION_SECRET=monthly-notification-secret:${MONTHLY_NOTIFICATION_SECRET_VERSION}" \
             --set-env-vars "^@^SHEET_ID=${SHEET_ID}@SHEET_GID=${SHEET_GID}@ALLOWED_GROUP_IDS=${ALLOWED_GROUP_IDS}" \
             --min-instances 0 --max-instances 1 \
             --cpu 1 --memory 512Mi --concurrency 20 --timeout 60 \
