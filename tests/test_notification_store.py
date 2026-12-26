@@ -1,18 +1,17 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 
-from google.api_core.exceptions import AlreadyExists
-
 from notification_store import (
-    NOTIFICATION_MARKER_TTL,
-    PRIVATE_CHAT_TTL,
-    FirestoreNotificationStore,
+    REPORT_CLAIM_LEASE,
+    REPORT_MARKER_TTL,
+    FirestoreMonthlyReportStore,
 )
 
 
 class Snapshot:
     def __init__(self, data):
         self._data = data
+        self.exists = bool(data)
 
     def to_dict(self):
         return self._data
@@ -22,38 +21,8 @@ class Document:
     def __init__(self, data):
         self.data = data
 
-    async def set(self, value):
-        self.data.update(value)
-
-    async def get(self):
+    async def get(self, transaction=None):
         return Snapshot(self.data)
-
-    async def create(self, value):
-        if self.data:
-            raise AlreadyExists("already claimed")
-        self.data.update(value)
-
-    def to_dict(self):
-        return self.data
-
-
-class Query:
-    def __init__(self, collection, field, expected, limit):
-        self.collection = collection
-        self.field = field
-        self.expected = expected
-        self.max_results = limit
-
-    def limit(self, count):
-        self.max_results = count
-        return self
-
-    async def get(self):
-        matches = [
-            document for document in self.collection.documents.values()
-            if document.data.get(self.field) == self.expected
-        ]
-        return matches[:self.max_results]
 
 
 class Collection:
@@ -63,10 +32,6 @@ class Collection:
     def document(self, key):
         return self.documents.setdefault(key, Document({}))
 
-    def where(self, field, operator, expected):
-        assert operator == "=="
-        return Query(self, field, expected, 100)
-
 
 class FakeFirestore:
     def __init__(self):
@@ -75,51 +40,81 @@ class FakeFirestore:
     def collection(self, name):
         return self.collections.setdefault(name, Collection())
 
+    def transaction(self):
+        return FakeTransaction()
+
     def close(self):
         pass
+
+
+class FakeTransaction:
+    def __init__(self):
+        self._max_attempts = 1
+        self._read_only = False
+        self._id = None
+        self.in_progress = False
+        self._writes = []
+
+    def _clean_up(self):
+        self._writes = []
+        self._id = None
+
+    async def _begin(self, retry_id=None):
+        self._id = b"fake-transaction"
+        self.in_progress = True
+
+    def set(self, ref, data, merge=False):
+        self._writes.append(("set", ref, data, merge))
+
+    def delete(self, ref):
+        self._writes.append(("delete", ref, None, False))
+
+    async def _commit(self):
+        for operation, ref, data, merge in self._writes:
+            if operation == "delete":
+                ref.data.clear()
+            elif merge:
+                ref.data.update(data)
+            else:
+                ref.data = dict(data)
+        self.in_progress = False
+        self._clean_up()
+
+    async def _rollback(self):
+        self.in_progress = False
+        self._clean_up()
 
 
 def run(coro):
     return asyncio.run(coro)
 
 
-def test_private_chat_mapping_is_normalized_bound_to_user_and_expires():
+def test_monthly_report_claim_recovers_expired_lease_and_is_idempotent():
     client = FakeFirestore()
-    store = FirestoreNotificationStore(client)
-    run(store.remember_private_chat("@Member_Fake", 44, 987))
+    store = FirestoreMonthlyReportStore(client)
+    first = run(store.claim_monthly_report("2026-12"))
+    assert first.status == "claimed"
+    assert first.token
+    assert run(store.claim_monthly_report("2026-12")).status == "in_progress"
+    records = client.collection("monthly_reports").documents
+    record = records["2026-12"].data
+    assert record["status"] == "pending"
+    assert "claim_token" in record
+    assert (record["expires_at"] - datetime.now(timezone.utc)).total_seconds() <= (
+        REPORT_MARKER_TTL.total_seconds()
+    )
+    assert (record["lease_expires_at"] - datetime.now(timezone.utc)).total_seconds() <= (
+        REPORT_CLAIM_LEASE.total_seconds()
+    )
 
-    assert run(store.get_private_chat("member_fake")) == (44, 987)
-    record = next(iter(client.collection("private_chats").documents.values())).data
-    assert record["telegram_user_id"] == 987
-    assert record["username_hash"] != "member_fake"
-    assert record["expires_at"] - record["updated_at"] == PRIVATE_CHAT_TTL
+    record["lease_expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
+    recovered = run(store.claim_monthly_report("2026-12"))
+    assert recovered.status == "claimed"
+    assert recovered.token != first.token
 
-    record["expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
-    assert run(store.get_private_chat("member_fake")) is None
-
-
-def test_username_change_replaces_old_mapping_and_ambiguous_mapping_is_skipped():
-    client = FakeFirestore()
-    store = FirestoreNotificationStore(client)
-    run(store.remember_private_chat("old_name", 44, 987))
-    run(store.remember_private_chat("new_name", 44, 987))
-
-    assert run(store.get_private_chat("old_name")) is None
-    assert run(store.get_private_chat("new_name")) == (44, 987)
-
-    run(store.remember_private_chat("new_name", 55, 654))
-    assert run(store.get_private_chat("new_name")) is None
-    records = list(client.collection("private_chats").documents.values())
-    records[0].data["expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
-    assert run(store.get_private_chat("new_name")) == (55, 654)
-
-
-def test_monthly_claim_is_atomic_and_scoped_to_month():
-    store = FirestoreNotificationStore(FakeFirestore())
-    assert run(store.claim_monthly_notification(987, "2026-12"))
-    assert not run(store.claim_monthly_notification(987, "2026-12"))
-    assert run(store.claim_monthly_notification(987, "2027-01"))
-
-    records = store._client.collection("monthly_notifications").documents.values()
-    record = next(iter(records)).data
-    assert record["expires_at"] - datetime.now(timezone.utc) <= NOTIFICATION_MARKER_TTL
+    run(store.release_monthly_report("2026-12", first.token))
+    assert run(store.claim_monthly_report("2026-12")).status == "in_progress"
+    assert run(store.complete_monthly_report("2026-12", recovered.token))
+    assert records["2026-12"].data["status"] == "sent"
+    assert not run(store.complete_monthly_report("2026-12", first.token))
+    assert run(store.claim_monthly_report("2026-12")).status == "sent"

@@ -387,15 +387,15 @@ class MemberDirectory:
             return Ambiguous()
         return NoPoints() if values[0] is None else PointsFound(values[0])
 
-    async def low_points(self, threshold: float = 3.0) -> list[tuple[str, float]]:
-        """Return unambiguous usernames with a balance below threshold."""
+    async def count_low_points(self, threshold: float = 3.0) -> int:
+        """Count members with an unambiguous balance below threshold."""
         snapshot = await self._snapshot_now()
-        low = []
-        for username, rows in snapshot.items():
+        count = 0
+        for rows in snapshot.values():
             values = [row[1] for row in rows]
             if len(set(values)) > 1:
                 continue
             points = values[0]
             if points is not None and points < threshold:
-                low.append((username, points))
-        return low
+                count += 1
+        return count

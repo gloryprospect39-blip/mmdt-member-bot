@@ -127,14 +127,14 @@ def test_expiry_button_and_command_still_work_in_group_and_dm():
     assert grp.callback_query.message.reply_text.call_args[0][0] == "Your membership expires on 30-Apr-2027."
 
 
-def test_private_chat_is_recorded_by_normalized_username():
+def test_private_interaction_does_not_persist_member_chat_routing():
     ctx = make_ctx()
     store = Mock()
     store.remember_private_chat = AsyncMock()
     ctx.application.bot_data["notification_store"] = store
     update = command_update(USER, "private", "@Bob_FAKE")
     run(handlers.points_command(update, ctx))
-    store.remember_private_chat.assert_awaited_once_with("@Bob_FAKE", USER, USER)
+    store.remember_private_chat.assert_not_awaited()
 
 
 @pytest.mark.parametrize("fn_kind", ["command", "button"])

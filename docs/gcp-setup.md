@@ -1,6 +1,6 @@
 # GCP setup (one-time, in order)
 
-What this deploys: one Cloud Run service (webhook), a runtime service account with read-only Sheets access and Firestore access for notification routing/idempotency records, secrets in Secret Manager, and deploys from GitHub Actions through Workload Identity Federation (no keys).
+What this deploys: one Cloud Run service (webhook), a runtime service account with read-only Sheets access and Firestore access for monthly report idempotency, secrets in Secret Manager, and deploys from GitHub Actions through Workload Identity Federation (no keys).
 
 ## Accepted risk: the Sheet is the master members sheet
 
@@ -8,7 +8,7 @@ Sharing the file to the service account as Viewer exposes **every tab and column
 
 - it requests only the header row and the `tele_name`, `expired_date` and `mem_points` columns, found by header name, for the one tab (resolved from the gid);
 - it keeps only username → (date, points) in memory and never returns or logs other columns, usernames, dates or points.
-- for monthly reminders, it stores private chat IDs and Telegram user IDs in Firestore. Each record is keyed by a hash of the Telegram user ID and looked up using a hash of the normalized username, so a username change replaces the old mapping when the member next interacts privately. These routing records expire after 90 days. A hashed per-user/month attempt marker prevents duplicate reminders and expires after 120 days. Firestore TTL policies must be enabled for these collections.
+- monthly reporting counts unambiguous `mem_points` balances below 3 and sends only that count to the configured administrator chat. It never looks up member chat destinations or sends member-specific messages. Firestore stores a month-level pending/sent marker, which expires after 120 days. Use a private administrator chat where practical; an aggregate count can still disclose information in a small group. If using a group, keep it restricted to admins.
 
 The expected header row is `id | full_name | email | cohort_id | tele_name | country | first_joined_date | latest_renew_date | expired_date | status | mem_points` (order is free; names must match, each exactly once).
 
@@ -33,6 +33,7 @@ export GH_OWNER_ID=YOUR_GITHUB_OWNER_ID
 export SHEET_ID=YOUR_SHEET_ID
 export SHEET_GID=YOUR_SHEET_GID
 export ALLOWED_GROUP_IDS=-1001234567890   # comma-separated chat ids of the registered private groups (replace)
+export ADMIN_CHAT_ID=-1001234567890      # admin-only report chat; use the administrator's DM id if preferred
 ```
 
 ## Steps
@@ -70,11 +71,11 @@ export ALLOWED_GROUP_IDS=-1001234567890   # comma-separated chat ids of the regi
    gcloud projects add-iam-policy-binding "$PROJECT_ID" \
      --member="serviceAccount:$RUNTIME_SA_EMAIL" --role=roles/datastore.user
    ```
-   Create TTL policies for both collections (they take effect when the collections are used):
+   Enable TTL for the monthly report marker collection:
    ```bash
-   gcloud firestore fields ttls update expires_at --collection-group=private_chats --enable-ttl
-   gcloud firestore fields ttls update expires_at --collection-group=monthly_notifications --enable-ttl
+   gcloud firestore fields ttls update expires_at --collection-group=monthly_reports --enable-ttl
    ```
+   If an older deployment created `private_chats` records, leave their existing TTL policy enabled until those records expire. The updated bot no longer reads or writes them.
 
 5. **Artifact Registry** (keep only recent images to stay in the free 0.5 GB).
    ```bash
@@ -95,6 +96,8 @@ export ALLOWED_GROUP_IDS=-1001234567890   # comma-separated chat ids of the regi
    done
    ```
    For rotations, add a secret version and update the corresponding Actions version variable; do not put the secret value in GitHub Actions.
+
+   For a private admin destination, the administrator must first open the bot and send `/start`. For a group, add the bot as a member and set `ADMIN_CHAT_ID` to that group's chat ID.
 
 7. **Share the Sheet.** Open the Sheet → Share → add `$RUNTIME_SA_EMAIL` as **Viewer** (untick "Notify"). Do not turn on link sharing. If the Sheet belongs to a Google Workspace domain that blocks sharing outside it, an admin must allow it.
 
@@ -127,7 +130,7 @@ export ALLOWED_GROUP_IDS=-1001234567890   # comma-separated chat ids of the regi
     gcloud run deploy "$SERVICE" --region "$REGION" --image "$IMAGE" \
       --service-account "$RUNTIME_SA_EMAIL" \
       --set-secrets "TELEGRAM_BOT_TOKEN=telegram-bot-token:1,TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:1,MONTHLY_NOTIFICATION_SECRET=monthly-notification-secret:1" \
-      --set-env-vars "^@^SHEET_ID=$SHEET_ID@SHEET_GID=$SHEET_GID@ALLOWED_GROUP_IDS=$ALLOWED_GROUP_IDS" \
+      --set-env-vars "^@^SHEET_ID=$SHEET_ID@SHEET_GID=$SHEET_GID@ALLOWED_GROUP_IDS=$ALLOWED_GROUP_IDS@ADMIN_CHAT_ID=$ADMIN_CHAT_ID" \
       --min-instances 0 --max-instances 1 --cpu 1 --memory 512Mi --concurrency 20 --timeout 60 \
       --allow-unauthenticated
     ```
@@ -150,6 +153,7 @@ export ALLOWED_GROUP_IDS=-1001234567890   # comma-separated chat ids of the regi
     | `RUNTIME_SERVICE_ACCOUNT` | `$RUNTIME_SA_EMAIL` |
     | `GCP_WIF_PROVIDER` | `$WIF_PROVIDER` |
     | `MONTHLY_NOTIFICATION_SECRET_VERSION` | `1` (Secret Manager version; value is never stored in Actions) |
+    | `ADMIN_CHAT_ID` | Telegram chat ID for an admin-only group or the administrator's private chat (the bot must be able to send there) |
     | `SHEET_ID` / `SHEET_GID` | values above (Actions **variables**, not secrets; see "Switching to a new sheet") |
     | `ALLOWED_GROUP_IDS` | comma-separated ids of the registered private groups, e.g. `-1001234567890,-1009876543210` (required; the service will not start without it). Get an id by opening the group in web.telegram.org: `#-1234567890` in the URL means `-1001234567890`. Not secret. |
 

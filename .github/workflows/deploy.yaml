@@ -33,14 +33,19 @@ jobs:
       SHEET_ID: ${{ vars.SHEET_ID }}
       SHEET_GID: ${{ vars.SHEET_GID }}
       ALLOWED_GROUP_IDS: ${{ vars.ALLOWED_GROUP_IDS }}
+      ADMIN_CHAT_ID: ${{ vars.ADMIN_CHAT_ID }}
       TOKEN_SECRET_VERSION: ${{ vars.TOKEN_SECRET_VERSION || '1' }}
       WEBHOOK_SECRET_VERSION: ${{ vars.WEBHOOK_SECRET_VERSION || '1' }}
       MONTHLY_NOTIFICATION_SECRET_VERSION: ${{ vars.MONTHLY_NOTIFICATION_SECRET_VERSION || '1' }}
     steps:
-      - name: Require the ALLOWED_GROUP_IDS variable
+      - name: Require deployment chat configuration
         run: |
           if [ -z "${ALLOWED_GROUP_IDS// }" ]; then
             echo "::error::GitHub Actions variable ALLOWED_GROUP_IDS is empty or not set. Set it (Settings > Secrets and variables > Actions > Variables) to the registered group ids, then re-run."
+            exit 1
+          fi
+          if [ -z "${ADMIN_CHAT_ID// }" ]; then
+            echo "::error::GitHub Actions variable ADMIN_CHAT_ID is empty or not set. Set it to the administrator report chat ID, then re-run."
             exit 1
           fi
 
@@ -70,7 +75,7 @@ jobs:
             --image "$IMAGE_REF" \
             --service-account "$RUNTIME_SA" \
             --set-secrets "TELEGRAM_BOT_TOKEN=telegram-bot-token:${TOKEN_SECRET_VERSION},TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:${WEBHOOK_SECRET_VERSION},MONTHLY_NOTIFICATION_SECRET=monthly-notification-secret:${MONTHLY_NOTIFICATION_SECRET_VERSION}" \
-            --set-env-vars "^@^SHEET_ID=${SHEET_ID}@SHEET_GID=${SHEET_GID}@ALLOWED_GROUP_IDS=${ALLOWED_GROUP_IDS}" \
+            --set-env-vars "^@^SHEET_ID=${SHEET_ID}@SHEET_GID=${SHEET_GID}@ALLOWED_GROUP_IDS=${ALLOWED_GROUP_IDS}@ADMIN_CHAT_ID=${ADMIN_CHAT_ID}" \
             --min-instances 0 --max-instances 1 \
             --cpu 1 --memory 512Mi --concurrency 20 --timeout 60 \
             --quiet

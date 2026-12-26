@@ -59,6 +59,7 @@ Environment variable names (see [.env.example](.env.example)):
 | `ALLOWED_GROUP_IDS` | Comma-separated chat ids of registered groups, for example `-1001234567890,-1009876543210`. Required; a bad or empty value stops startup |
 | `EVENTS_URL` | Optional `https://` link shown under the My MMDT point reply. Defaults to the MMDT Events site when unset |
 | `MONTHLY_NOTIFICATION_SECRET` | Secret Manager value required to call `POST /notifications/monthly`. Use a 16-256 character random value |
+| `ADMIN_CHAT_ID` | Telegram chat ID that receives the aggregate monthly report. Required when `MONTHLY_NOTIFICATION_SECRET` is set; use an admin-only group or the administrator's private chat |
 
 `PORT` is set by Cloud Run. `scripts/set_webhook.py` registers, inspects or removes the webhook by hand; the app never does.
 
@@ -70,11 +71,11 @@ Environment variable names (see [.env.example](.env.example)):
 
 A wrong id, or a group that is later upgraded to a supergroup (it gets a new id), makes the bot treat that group as unregistered and leave it. Add the new id before or right after upgrading.
 
-### Month-end low-points notifications
+### Monthly low-points statistics
 
-The bot can POST to `/notifications/monthly` once per month. It reads the existing `mem_points` balance, sends a private reminder when an unambiguous balance is below 3, and skips members whose private chat has not been recorded in the previous 90 days.
+Configure Cloud Scheduler (or another scheduler) to POST to `/notifications/monthly` once per month, preferably near the end of the month in the UTC time zone (for example, 23:55 UTC on its last day). The report month is the current UTC month when the endpoint runs, and its count is the current Google Sheet snapshot at that time; it is not a historical month-end statistic. The bot sends one report to `ADMIN_CHAT_ID` with only the number of members whose unambiguous `mem_points` balance is below 3. It does not identify or message individual members.
 
-Private chat IDs are learned when a member uses `/start`, `/expiry`, `/points`, or a point/expiry button in a private chat. Firestore stores the chat ID, Telegram user ID, and an expiry timestamp. Username hashes are used for lookup; document IDs are hashes of Telegram user IDs. Chat mappings expire after 90 days, and per-user monthly attempt markers expire after 120 days. A username change replaces the previous mapping when that member next interacts privately; ambiguous mappings are skipped. See [docs/gcp-setup.md](docs/gcp-setup.md) for the data retention and setup details.
+Firestore stores a pending claim while delivery is in progress and a sent marker afterward. A pending claim can be reclaimed after its five-minute lease expires, so a process stopping before delivery does not permanently lose the month's report when scheduler retries continue beyond that lease. Since Telegram delivery and Firestore updates cannot be atomic, an ambiguous delivery outcome (for example, a timeout after Telegram accepted the message) can result in a duplicate when the lease expires. A concurrent request receives an `in_progress` status and HTTP 503 so the scheduler can retry; a delivered report returns `sent`, and a later request returns `already_sent`. Responses contain only the report month and status, never the aggregate count. Markers expire after 120 days. See [docs/gcp-setup.md](docs/gcp-setup.md) for setup details.
 
 Call the endpoint from Cloud Scheduler or another scheduler with:
 
@@ -83,7 +84,7 @@ POST https://YOUR-CLOUD-RUN-URL/notifications/monthly
 x-monthly-notification-secret: YOUR-MONTHLY-NOTIFICATION-SECRET
 ```
 
-Schedule it for the final day of each month and configure retries for non-2xx responses/timeouts. A per-user/month marker is atomically claimed before sending, so retries do not duplicate an attempt; a failed Telegram send is reported as `failed` and is not retried for that user until the next month. The response contains only aggregate `sent`, `skipped`, and `failed` counts, with no member identifiers.
+Use a private administrator chat where practical; otherwise restrict the destination to a small admin-only group. Even an aggregate count can reveal information about a very small group. Keep `MONTHLY_NOTIFICATION_SECRET` strong, private, and separate from the Telegram webhook secret. The administrator must have started the bot in a private chat, or the configured restricted group must include the bot as a member.
 
 ## Deployment
 

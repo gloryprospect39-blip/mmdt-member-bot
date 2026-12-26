@@ -174,19 +174,6 @@ def points_reply_for(result: PointsResult, events_url: str = DEFAULT_EVENTS_URL)
     return CANNOT_CONFIRM_POINTS  # Ambiguous: do not guess
 
 
-async def _remember_private_chat(context: ContextTypes.DEFAULT_TYPE, chat, user) -> None:
-    """Persist the private chat used for notifications without blocking normal replies."""
-    if chat is None or chat.type != "private" or user is None or not user.username:
-        return
-    store = context.application.bot_data.get("notification_store")
-    if store is None:
-        return
-    try:
-        await store.remember_private_chat(user.username, chat.id, user.id)
-    except Exception as exc:
-        log.error("private chat persistence failed: %s", type(exc).__name__)
-
-
 def _is_registered_group(context: ContextTypes.DEFAULT_TYPE, chat_id) -> bool:
     return chat_id in context.application.bot_data["allowed_groups"]
 
@@ -213,7 +200,6 @@ async def _lookup_reply(
     if kind == "other" or user is None:
         return None
     options: dict = {"reply_markup": keyboard() if kind == "private" else None}
-    await _remember_private_chat(context, chat, user)
     if not user.username:
         return NOT_REGISTERED, options
     directory = context.application.bot_data["directory"]
@@ -240,7 +226,6 @@ async def welcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
     if message is None:
         return
-    await _remember_private_chat(context, update.effective_chat, update.effective_user)
     if _chat_kind(context, update.effective_chat) != "other" and update.effective_user is not None:
         sent = await message.reply_text(WELCOME, reply_markup=keyboard())
         _remember_requester(context, update.effective_chat, sent, message)
